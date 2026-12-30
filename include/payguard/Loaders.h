@@ -16,7 +16,7 @@ namespace payguard {
 
 class AccountStore;
 
-// Thrown when an input file cannot be opened at all. Bad rows inside a file
+// Thrown when a file cannot be opened or written. Bad rows inside a file
 // never throw; they are skipped and counted in LoadStats.
 class IoError : public std::runtime_error {
 public:

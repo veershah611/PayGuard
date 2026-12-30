@@ -26,7 +26,44 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-Run on the hand-written sample data (`data/`):
+### Interactive demo
+
+From the project root, open the menu in PowerShell with
+
+```powershell
+.\build\payguard.exe --interactive --threads 4
+```
+
+On Linux or macOS use `./build/payguard -i --threads 4`. With a multi-configuration
+Visual Studio build, the binary may be in `build\Release\`. Press Enter to accept a
+bracketed default, `q` to cancel a prompt, or `0` at the menu to exit. Colors turn
+off when output is redirected or the `NO_COLOR` environment variable is set.
+
+| Key | Demonstration |
+|---|---|
+| 1 | Submit a payment. Try `C1001`, `M501`, `250`, `Ahmedabad`. On a fresh session the balance drops from ₹5,000 to ₹4,750. |
+| 2 | Inspect the account table. Enter `C1001` to check available funds, daily spending and the last trusted location. |
+| 3 | Simulate rapid payments, impossible travel, an unusually large payment, a blocked merchant, round amounts or a combined attack. With the shipped rules, scenario 6 scores 45 for velocity and 45 for travel, so the final payment is declined. |
+| 4 | Replay the configured transaction CSV with fresh accounts. With the sample inputs, 18 payments are approved, 5 flagged, 8 declined and 2 malformed rows skipped. |
+| 5 | Generate labelled CSVs with a chosen number of cards, transaction count and random seed. |
+| 6 | Benchmark the most recently generated dataset with a chosen worker count. Without a dataset, the menu first generates about a million payments on 10,000 cards. Run twice with different worker counts to compare throughput on the same input. |
+| 7–9 | View fraud alerts, transaction history or statistics, including a preview of the latest batch and paths to the full reports. |
+
+Manual payments use the current time and update in-memory balances until exit. Each
+scenario starts with a fresh demonstration card, simulated timestamps, a Pune/Dubai
+city table and a blocked merchant. Scenarios use your configured rules, so changes to
+the thresholds can change their outcomes. Sample runs and benchmarks use the same
+pipeline as batch mode. The benchmark measures CSV processing separately from generation.
+
+Session files go under `output/session-*` or the directory given by `--output`.
+The session audit uses `P` IDs for manual payments and `D` IDs for scenarios.
+Each replay, generated dataset and benchmark gets a separate subdirectory.
+With `--no-audit`, session history remains available in memory and batch audit
+previews are disabled. Original input files stay unchanged.
+
+### Batch mode
+
+Run on the hand-written sample data (`data/`) without opening the menu:
 
 ```bash
 ./build/payguard --threads 4
@@ -36,22 +73,27 @@ Generate a labelled synthetic data set and measure accuracy:
 
 ```bash
 ./build/generate_data --accounts 10000 --transactions 1000000 --malformed 20
-./build/payguard --data-dir data/generated
-./build/evaluate --audit output/audit.log --labels data/generated/labels.csv
+./build/payguard --data-dir data/generated --threads 4 --output output/experiment-1
+./build/evaluate --audit output/experiment-1/audit.log --labels data/generated/labels.csv
 ```
 
-Each run writes three files to `output/`:
+Use a fresh output directory for each evaluation. The evaluator reads the entire log,
+including earlier runs that may reuse transaction IDs. By default PayGuard writes to `output/`.
 
 | File | Contents |
 |---|---|
-| `audit.log` | One line per decision: id, card, amount, verdict, score, reasons, latency |
+| `audit.log` | Appends one line per decision across runs, with id, card, amount, verdict, score, reasons and latency |
 | `alerts.csv` | FLAGged transactions, riskiest first (the analyst queue) |
 | `metrics.txt` | Throughput, latency percentiles, decision counts, rule hits, accuracy, balance check, top risky cards |
+
+Each run replaces the two reports. PayGuard exits with an error if an output cannot be opened,
+written or closed. An output failure can leave partial results. Use `--no-audit` to leave the
+audit log untouched during benchmarks.
 
 ### Command-line options
 
 ```
-payguard [--data-dir DIR] [--accounts F] [--transactions F] [--blocklist F] [--cities F]
+payguard [-i | --interactive] [--data-dir DIR] [--accounts F] [--transactions F] [--blocklist F] [--cities F]
          [--labels F] [--config F] [--threads N] [--output DIR] [--console-alerts N]
          [--top-k K] [--no-audit]
 generate_data [--accounts N] [--transactions M] [--fraud-rate F] [--days D]
@@ -103,11 +145,11 @@ under the lock) → update card profile → release → audit line, observers, m
 
 | Rule | Triggers when | Default score |
 |---|---|---|
-| `velocity` | more than 5 attempts on the card within 60 s | 45 |
+| `velocity` | more than 5 attempts on the card within 60 s, or consecutive payments of at most ₹250 each less than 10 s apart | 45 |
 | `amount_anomaly` | amount above mean + 3σ of the card's approved spending (≥ 10 txns of history), measured on log(amount) | 40 |
 | `geo_impossibility` | implied travel speed from the last trusted location > 900 km/h (hops < 100 km ignored) | 45 |
 | `blocked_merchant` | merchant is on the blocklist | 80 |
-| `round_amount_burst` | ≥ 3 multiples of ₹1000 within 10 minutes | 40 |
+| `round_amount_burst` | ≥ 2 multiples of ₹1000 within 10 minutes | 40 |
 
 Any single rule reaches FLAG, two rules together reach DECLINE, and a blocklisted merchant is
 declined on its own. Thresholds, scores and every parameter are set in `rules.json`. Unknown rule
@@ -180,11 +222,9 @@ message.
 
 ### Choices beyond (or different from) the PRD
 
-1. **Amount anomaly in log space by default.** Card spending is roughly log-normal, so "mean + 3σ"
-   on raw amounts fires on 2–3% of perfectly normal purchases. On the 1M-transaction synthetic set,
-   the linear test gave **3.25% FPR / 29% precision**; the same Welford z-score on `log(amount)`
-   gave **0.76% FPR / 64% precision**, while recall on amount fraud only moved from 99.9% to 98.6%. Set
-   `"scale": "linear"` to get the PRD's literal formula.
+1. **Amount anomaly in log space by default.** The generator models card spending with a
+   log-normal distribution. The engine therefore computes the mean and standard deviation of
+   `log(amount)`. Set `"scale": "linear"` to apply the PRD's formula to raw amounts.
 2. **Only clean approvals update the card's baseline.** Location and spending statistics are
    updated on APPROVE only, not on FLAG or DECLINE. If a flagged charge in London moved the card's
    "last location", the cardholder's next genuine purchase at home would also look
@@ -195,6 +235,9 @@ message.
 4. **Unknown cities** are a hard decline (`UNKNOWN_CITY`) when a city table is loaded, per PRD §8.5.
    Turn this off with `"decline_unknown_city": false`.
 5. **FLAG is debited immediately** (PRD open question: approve now, review later).
+6. **Earlier burst alerts.** Velocity contributes its score once even when both windows trigger.
+   Omit both `pair_window_seconds` and `pair_max_rupees` to disable the small-payment check.
+   The shipped configuration also lowers the round-amount rule's `min_count` from 3 to 2.
 
 ---
 
@@ -205,14 +248,15 @@ cards and 1,000,008 transactions, 2% injected fraud (`generate_data --malformed 
 
 | KPI | Target | Measured |
 |---|---|---|
-| Throughput, end to end (CSV parse → decision → audit log) | ≥ 100K txns/s | **1.2–1.6M txns/s** (4–8 workers) |
+| Throughput, CSV processing with audit logging | ≥ 100K txns/s | **1.63M txns/s** (4 workers) |
 | Throughput, engine only via pipeline (in-memory source) | — | **2.06M txns/s** (8 workers) |
 | Latency p50 / p95 / p99 per decision | p99 < 50 µs | **0.4 / 0.8 / 1.1 µs** |
 | Speedup, 1 → 8 threads (pipeline benchmark) | ≥ 3× | **4.1×** (0.51M → 2.06M txns/s) |
 | Single-thread decision cost at 10K / 100K / 1M cards | within ~10% | **0.80 / 1.32 / 1.49 µs** (see note) |
-| Fraud recall (flagged or declined) | ≥ 90% | **75.4%** (see breakdown) |
-| False positive rate (legit with a fraud alert) | ≤ 2% | **0.76%** |
-| Precision | report | **63.7%** |
+| Fraud recall (flagged or declined) | ≥ 90% | **93.33%** |
+| Rule recall (fraud alerts alone) | report | **84.53%** |
+| False positive rate (legit with a fraud alert) | ≤ 2% | **0.77%** |
+| Precision | report | **69.10%** |
 | Balance consistency | 0 discrepancies | **PASSED, 0** |
 | Concurrency stress (1M transfers, 8 threads) | 0 negative, 0 deadlocks | **passed** |
 | Malformed rows | 100% skipped, 0 crashes | **20 / 20 skipped** |
@@ -223,14 +267,16 @@ Recall by injected fraud type:
 |---|---|---|
 | Blocked merchant | 100% | exact match |
 | Geo-impossible | 100% | |
-| Amount anomaly | 98.6% | the misses stay under the card's log-space threshold |
-| Round-amount burst | 78.6% | the first 2 charges of each burst cannot trigger a "≥ 3" rule |
-| Velocity (card testing) | 56.9% | the first 5 charges of each 8–15 charge burst cannot trigger a "> 5" rule |
+| Amount anomaly | 99.55% | the card's baseline determines the threshold |
+| Round-amount burst | 89.30% | the second round payment can trigger a flag |
+| Velocity (card testing) | 91.34% | the second small payment can trigger a flag |
 
-Every charge in a burst is labelled fraud, including the ones no streaming rule can see coming.
-That keeps the recall figure honest, but caps it. Ways to raise recall: lower `max_txns`, or add
-retroactive alerting that, once velocity fires, flags the card's earlier charges in the window for
-review. The threshold sweep from `evaluate` shows the trade-off between FPR and recall.
+All charges in a simulated fraud burst carry the fraud label, including the first.
+On seed 42, the engine flagged or declined 18,674 of 20,008 fraudulent transactions.
+Fraud rules raised 16,913 alerts on these transactions. Account checks declined the other
+1,761 before scoring. Two further million-transaction runs (seeds 137 and 2026) reached
+93.26% and 93.25% overall recall, with false positive rates of 0.78% and 0.77%.
+These figures measure the synthetic workload. Real spending patterns can differ.
 
 **Note on scaling:** lookups are O(1) and per-card state is bounded, so cost per decision does not
 depend on how much history exists. The step from 10K to 100K cards is a cache effect: about 10K
@@ -245,10 +291,12 @@ Reproduce the benchmarks with `./build/bench_engine`.
 
 ## Testing
 
-81 GoogleTest cases in `tests/`:
+CTest runs the GoogleTest suite and a CLI integration test in `tests/`.
 
 | File | Covers |
 |---|---|
+| `cli.cmake` | repeated runs, audit retention on missing inputs, and unwritable audit and report paths |
+| `interactive.cmake` | menu navigation, input validation, scenario decisions, account isolation, generation, benchmark and reports |
 | `test_util.cpp` | money parsing/formatting, CSV parsing, loaders, Welford against brute force, percentiles against a sorted reference, the queue |
 | `test_account.cpp` | debit, credit limit, daily limit and day rollover, transfers, the store |
 | `test_rules.cpp` | every rule at and around its boundaries, the sliding window, factory and config validation |
@@ -274,7 +322,7 @@ the suite under ThreadSanitizer, AddressSanitizer + UBSan, and lcov coverage.
 config/rules.json            rule set, thresholds, engine settings
 data/                        small hand-written sample (accounts, transactions, blocklist, cities)
 include/payguard/            public headers (rules/ holds the FraudRule hierarchy)
-src/                         implementation + main.cpp (CLI)
+src/                         engine, main.cpp (batch CLI) and Interactive.cpp (menu)
 tools/generate_data.cpp      synthetic data with labelled, injected fraud
 tools/evaluate.cpp           accuracy report and threshold sweep from audit.log + labels
 tests/                       GoogleTest suite (tests/data = fixtures)

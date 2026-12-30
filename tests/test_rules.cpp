@@ -107,7 +107,23 @@ TEST(VelocityRule, WindowBoundaryIsExclusiveOfOldestSecond) {
     EXPECT_TRUE(rule.evaluate(txnAt(kT0 + 59), p).triggered);
 }
 
+TEST(VelocityRule, SmallConsecutiveAttemptsHaveAShorterWindow) {
+    VelocityRule rule(5, 60, 45, 10, rupees(250));
+    CardProfile profile;
+    const auto small = rupees(250);
+    EXPECT_FALSE(rule.evaluate(txnAt(kT0, small), profile).triggered);
+    profile.recordAttempt(kT0, small);
+    EXPECT_TRUE(rule.evaluate(txnAt(kT0 + 9, small), profile).triggered);
+    EXPECT_FALSE(rule.evaluate(txnAt(kT0 + 10, small), profile).triggered);
+    EXPECT_FALSE(rule.evaluate(txnAt(kT0 + 1, small + 1), profile).triggered);
+    profile.recordAttempt(kT0 + 1, small + 1);
+    EXPECT_FALSE(rule.evaluate(txnAt(kT0 + 2, small), profile).triggered);
+}
+
 TEST(VelocityRule, RejectsBadParameters) {
+    EXPECT_THROW(VelocityRule(5, 60, 45, 61, rupees(250)), std::invalid_argument);
+    EXPECT_THROW(VelocityRule(5, 60, 45, 10, 0), std::invalid_argument);
+    EXPECT_THROW(VelocityRule(5, 60, 45, 0, rupees(250)), std::invalid_argument);
     EXPECT_THROW(VelocityRule(0, 60, 1), std::invalid_argument);
     EXPECT_THROW(VelocityRule(5, 0, 1), std::invalid_argument);
     EXPECT_THROW(VelocityRule(5, CardProfile::kRetentionSeconds + 1, 1), std::invalid_argument);
@@ -258,6 +274,11 @@ TEST(RuleFactory, BuildsDefaultConfigInOrder) {
     EXPECT_EQ(rules[2]->name(), "GEO_IMPOSSIBLE");
     EXPECT_EQ(rules[3]->name(), "BLOCKED_MERCHANT");
     EXPECT_EQ(rules[4]->name(), "ROUND_AMOUNT_BURST");
+    CardProfile profile;
+    profile.recordAttempt(kT0, rupees(100));
+    EXPECT_TRUE(rules[0]->evaluate(txnAt(kT0 + 5), profile).triggered);
+    profile.recordAttempt(kT0 + 10, rupees(1000));
+    EXPECT_TRUE(rules[4]->evaluate(txnAt(kT0 + 130, rupees(2000)), profile).triggered);
     EXPECT_DOUBLE_EQ(config.thresholds.flag, 40);
     EXPECT_DOUBLE_EQ(config.thresholds.decline, 70);
 }

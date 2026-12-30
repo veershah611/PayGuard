@@ -234,6 +234,7 @@ TEST(Concurrency, QueueDeliversEveryItemExactlyOnce) {
 
 TEST(Concurrency, AsyncAuditLoggerKeepsEveryLine) {
     const std::string path = ::testing::TempDir() + "payguard_concurrent_audit.log";
+    std::ofstream(path, std::ios::trunc).close();
     {
         AuditLogger logger(path, AuditLogger::Mode::Async, 4096);
         runThreads(kThreads, [&](int worker) {

@@ -81,16 +81,17 @@ add_library(payguard_core STATIC
     src/MetricsCollector.cpp
     src/Pipeline.cpp
     src/Report.cpp
+    tools/generate_data.cpp
 )
 target_include_directories(payguard_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(payguard_core
     PUBLIC nlohmann_json::nlohmann_json Threads::Threads payguard_options)
 
-add_executable(payguard src/main.cpp)
+add_executable(payguard src/main.cpp src/Interactive.cpp)
 target_link_libraries(payguard PRIVATE payguard_core)
 
 if(PAYGUARD_BUILD_TOOLS)
-    add_executable(generate_data tools/generate_data.cpp)
+    add_executable(generate_data tools/generate_main.cpp)
     target_link_libraries(generate_data PRIVATE payguard_core)
 
     add_executable(evaluate tools/evaluate.cpp)
@@ -121,6 +122,14 @@ if(PAYGUARD_BUILD_TESTS)
 
     include(GoogleTest)
     gtest_discover_tests(payguard_tests DISCOVERY_TIMEOUT 60)
+    add_test(NAME CLI.Outputs
+        COMMAND ${CMAKE_COMMAND} "-DPAYGUARD=$<TARGET_FILE:payguard>"
+                "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli.cmake")
+    set_tests_properties(CLI.Outputs PROPERTIES TIMEOUT 60)
+    add_test(NAME CLI.Interactive
+        COMMAND ${CMAKE_COMMAND} "-DPAYGUARD=$<TARGET_FILE:payguard>"
+                "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/interactive.cmake")
+    set_tests_properties(CLI.Interactive PROPERTIES TIMEOUT 60)
 endif()
 
 # ---------------------------------------------------------------------------

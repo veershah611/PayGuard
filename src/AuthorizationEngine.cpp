@@ -50,7 +50,8 @@ std::vector<std::string> AuthorizationEngine::ruleNames() const {
     return names;
 }
 
-Decision AuthorizationEngine::process(const Transaction& txn) {
+Decision AuthorizationEngine::process(const Transaction& txn, std::vector<double>* scores) {
+    if (scores) scores->clear();
     // A1: card exists. The map is read-only during processing, so no lock.
     Account* account = accounts_.find(txn.cardId);
     if (account == nullptr) {
@@ -87,6 +88,7 @@ Decision AuthorizationEngine::process(const Transaction& txn) {
     double score = 0.0;
     for (std::size_t i = 0; i < rules_.size(); ++i) {
         RuleResult result = rules_[i]->evaluate(txn, profile);
+        if (scores) scores->push_back(result.triggered ? result.score : 0.0);
         if (result.triggered) {
             score += result.score;
             decision.ruleHits |= 1u << i;

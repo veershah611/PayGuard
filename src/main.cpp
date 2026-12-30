@@ -2,14 +2,15 @@
 
 #include <algorithm>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_set>
 
+#include "Cli.h"
 #include "payguard/AccountStore.h"
 #include "payguard/AlertQueue.h"
 #include "payguard/AuditLogger.h"
@@ -17,6 +18,7 @@
 #include "payguard/Config.h"
 #include "payguard/Loaders.h"
 #include "payguard/MetricsCollector.h"
+#include "payguard/OutputFile.h"
 #include "payguard/Pipeline.h"
 #include "payguard/Report.h"
 #include "payguard/RiskyCardTracker.h"
@@ -27,22 +29,7 @@
 namespace fs = std::filesystem;
 using namespace payguard;
 
-namespace {
-
-struct Options {
-    std::string dataDir = "data";
-    std::optional<std::string> accounts;
-    std::optional<std::string> transactions;
-    std::optional<std::string> blocklist;
-    std::optional<std::string> cities;
-    std::optional<std::string> labels;
-    std::string config = "config/rules.json";
-    std::string outputDir = "output";
-    std::optional<std::size_t> threads;
-    std::size_t consoleAlerts = 10;
-    std::size_t topK = 10;
-    bool audit = true;
-};
+namespace payguard::cli {
 
 void printUsage() {
     std::cout <<
@@ -59,6 +46,7 @@ Inputs (defaults are taken from --data-dir):
   --config FILE         rule configuration                         [config/rules.json]
 
 Run:
+  -i, --interactive     open the payment and fraud demonstration menu
   --threads N           worker threads, 0 = all hardware threads   [from config]
   --output DIR          where audit.log, alerts.csv, metrics.txt go [output]
   --console-alerts N    print the first N fraud alerts              [10]
@@ -99,6 +87,9 @@ std::optional<Options> parseArgs(int argc, char** argv, int& exitCode) {
             printUsage();
             exitCode = 0;
             return std::nullopt;
+        } else if (arg == "--interactive" || arg == "-i") {
+            o.interactive = true;
+            continue;
         } else if (arg == "--no-audit") {
             o.audit = false;
             continue;
@@ -152,7 +143,38 @@ std::optional<std::string> resolveOptional(const std::optional<std::string>& exp
     return std::nullopt;
 }
 
-int run(const Options& o) {
+// Only interactive runs sample the reader position. Leave the normal batch path untouched.
+class ProgressSource : public TransactionSource {
+public:
+    ProgressSource(CsvTransactionSource& source, std::uintmax_t bytes,
+                   const std::function<void(int)>& progress)
+        : source_(source), bytes_(bytes), progress_(progress) {
+        progress_(0);
+    }
+
+    bool next(Transaction& txn) override {
+        if (!source_.next(txn)) return false;
+        if (bytes_ && source_.stats().loaded % 4096 == 0) {
+            const auto pos = source_.position();
+            if (pos > 0) {
+                const auto percent = std::min(99, static_cast<int>(100.0 * pos / bytes_));
+                if (percent > last_) {
+                    last_ = percent;
+                    progress_(percent);
+                }
+            }
+        }
+        return true;
+    }
+
+private:
+    CsvTransactionSource& source_;
+    std::uintmax_t bytes_;
+    const std::function<void(int)>& progress_;
+    int last_ = 0;
+};
+
+int run(const Options& o, const std::function<void(int)>& progress) {
     // --- Configuration: fail fast on anything we do not understand.
     const Config config = Config::loadFile(o.config);
 
@@ -181,7 +203,7 @@ int run(const Options& o) {
               << " cities\n";
 
     std::unique_ptr<LabelMap> labels;
-    if (labelsPath) {
+    if (labelsPath && !o.interactive) {
         labels = std::make_unique<LabelMap>(loadLabels(*labelsPath));
         std::cout << "Loaded " << withThousands(labels->size()) << " ground-truth labels\n";
     }
@@ -206,7 +228,13 @@ int run(const Options& o) {
         threads = std::max(1u, std::thread::hardware_concurrency());
     }
 
+    if (o.interactive) {
+        return interactive(o, config, accounts, engine, threads,
+                           config.engine.declineUnknownCity && !cities->empty());
+    }
+
     // --- Outputs and observers.
+    CsvTransactionSource source(transactionsPath);
     fs::create_directories(o.outputDir);
     const fs::path outDir(o.outputDir);
     std::unique_ptr<AuditLogger> audit;
@@ -216,7 +244,9 @@ int run(const Options& o) {
     MetricsCollector metrics(threads, names, labels.get());
     AlertQueue alertQueue;
     RiskyCardTracker riskyCards;
-    ConsoleAlertListener console(std::cout, o.consoleAlerts);
+    // Keep worker alerts from interrupting the progress bar on the reader thread.
+    std::ostringstream bufferedAlerts;
+    ConsoleAlertListener console(progress ? bufferedAlerts : std::cout, o.consoleAlerts);
 
     PipelineOptions pipelineOptions;
     pipelineOptions.threads = threads;
@@ -232,10 +262,19 @@ int run(const Options& o) {
     const Money initialTotal = accounts.totalBalance();
     std::cout << "Processing " << transactionsPath << " with " << threads
               << " worker thread(s)...\n";
-    CsvTransactionSource source(transactionsPath);
-    const PipelineResult result = pipeline.run(source);
+    PipelineResult result;
+    if (progress) {
+        ProgressSource tracked(source, fs::file_size(transactionsPath), progress);
+        result = pipeline.run(tracked);
+    } else {
+        result = pipeline.run(source);
+    }
     if (audit) {
-        audit->flush();
+        audit->close();
+    }
+    if (progress) {
+        progress(100);
+        std::cout << bufferedAlerts.str();
     }
     if (console.suppressed() != 0) {
         std::cout << "... " << withThousands(console.suppressed())
@@ -258,31 +297,37 @@ int run(const Options& o) {
     report.alertsQueued = alertQueue.size();
 
     {
-        std::ofstream alertsFile(outDir / "alerts.csv");
-        writeAlertsCsv(alertsFile, alertQueue.drainSorted());
+        OutputFile alertsFile(outDir / "alerts.csv");
+        writeAlertsCsv(alertsFile.stream(), alertQueue.drainSorted());
+        alertsFile.close();
     }
     {
-        std::ofstream metricsFile(outDir / "metrics.txt");
-        writeMetricsReport(metricsFile, report);
+        OutputFile metricsFile(outDir / "metrics.txt");
+        writeMetricsReport(metricsFile.stream(), report);
+        metricsFile.close();
     }
 
-    std::cout << '\n';
-    writeMetricsReport(std::cout, report);
+    if (progress) {
+        showBatchSummary(report);
+    } else {
+        std::cout << '\n';
+        writeMetricsReport(std::cout, report);
+    }
     std::cout << "\nWrote " << (o.audit ? "audit.log, " : "") << "alerts.csv and metrics.txt to "
               << outDir.string() << '\n';
     return report.balance.passed() ? 0 : 1;
 }
 
-}  // namespace
+}  // namespace payguard::cli
 
 int main(int argc, char** argv) {
     int exitCode = 0;
-    const auto options = parseArgs(argc, argv, exitCode);
+    const auto options = cli::parseArgs(argc, argv, exitCode);
     if (!options) {
         return exitCode;
     }
     try {
-        return run(*options);
+        return cli::run(*options);
     } catch (const ConfigError& e) {
         std::cerr << "config error: " << e.what() << '\n';
         return 2;

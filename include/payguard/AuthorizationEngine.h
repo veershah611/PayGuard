@@ -34,7 +34,8 @@ public:
                         EngineOptions options = {},
                         std::shared_ptr<const CityTable> cities = nullptr);
 
-    Decision process(const Transaction& txn);
+    // Optional per-rule contributions in ruleNames() order for interactive explanations.
+    Decision process(const Transaction& txn, std::vector<double>* scores = nullptr);
 
     std::size_t ruleCount() const { return rules_.size(); }
     std::vector<std::string> ruleNames() const;

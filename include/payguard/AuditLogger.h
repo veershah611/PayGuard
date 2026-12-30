@@ -26,7 +26,7 @@ class AuditLogger {
 public:
     enum class Mode { Sync, Async };
 
-    // Truncates `path`; lines are only ever appended after that.
+    // Creates the log if needed and preserves decisions from previous runs.
     explicit AuditLogger(const std::string& path, Mode mode = Mode::Async,
                          std::size_t maxPendingBytes = 16u << 20);
     ~AuditLogger();
@@ -40,6 +40,9 @@ public:
     // Blocks until everything written so far has reached the OS.
     void flush();
 
+    // Call after producers have stopped to surface delayed write/close errors.
+    void close();
+
     std::uint64_t linesWritten() const;
 
     // Appends the audit line for one decision to `out`.
@@ -49,7 +52,10 @@ public:
 private:
     void writerLoop();
     void writeChunk(const std::string& chunk);
+    void stopWriter();
+    void checkFailure() const;
 
+    const std::string path_;
     std::ofstream out_;
     const Mode mode_;
     const std::size_t maxPendingBytes_;
@@ -65,6 +71,7 @@ private:
     bool flushRequested_ = false;
     std::uint64_t lines_ = 0;
     bool stopping_ = false;
+    bool failed_ = false;
     std::thread writer_;
 };
 

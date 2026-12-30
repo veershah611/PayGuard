@@ -26,6 +26,7 @@ public:
     explicit CsvTransactionSource(const std::string& path);  // throws IoError
     bool next(Transaction& out) override;
     const LoadStats& stats() const { return stats_; }
+    std::streamoff position() { return in_.tellg(); }
 
 private:
     std::ifstream in_;

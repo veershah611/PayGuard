@@ -26,7 +26,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <random>
 #include <string>
@@ -34,7 +33,9 @@
 
 #include "payguard/CityTable.h"
 #include "payguard/Money.h"
+#include "payguard/OutputFile.h"
 #include "payguard/StringUtil.h"
+#include "payguard/SyntheticData.h"
 
 namespace fs = std::filesystem;
 using payguard::Money;
@@ -79,17 +80,6 @@ enum FraudType : std::uint8_t { kLegit, kVelocity, kGeo, kAmount, kBlocked, kRou
 constexpr const char* kTypeNames[kTypeCount] = {"",       "VELOCITY",         "GEO",
                                                 "AMOUNT", "BLOCKED_MERCHANT", "ROUND_AMOUNT"};
 
-struct Options {
-    std::size_t accounts = 10'000;
-    std::size_t transactions = 1'000'000;
-    double fraudRate = 0.02;
-    int days = 30;
-    std::uint64_t seed = 42;
-    std::size_t malformed = 0;
-    std::string outDir = "data/generated";
-    std::int64_t start = 1'728'000'000;  // 2024-10-04 UTC
-};
-
 struct Card {
     std::string id;
     int home = 0;
@@ -115,16 +105,20 @@ double distanceKm(int a, int b) {
 
 class Generator {
 public:
-    explicit Generator(Options options) : o_(std::move(options)), rng_(o_.seed) {}
+    explicit Generator(payguard::SyntheticOptions options) : o_(std::move(options)), rng_(o_.seed) {}
 
-    void run() {
+    void run(const std::function<void(int)>& progress) {
         fs::create_directories(o_.outDir);
         makeCards();
+        if (progress) progress(1);
         makeLegit();
+        if (progress) progress(2);
         makeFraud();
+        if (progress) progress(3);
         std::stable_sort(events_.begin(), events_.end(),
                          [](const Event& a, const Event& b) { return a.ts < b.ts; });
-        writeAll();
+        if (progress) progress(4);
+        writeAll(progress);
     }
 
 private:
@@ -333,33 +327,39 @@ private:
         events_.insert(events_.end(), fraud_.begin(), fraud_.end());
     }
 
-    void writeAll() {
+    void writeAll(const std::function<void(int)>& progress) {
         const fs::path dir(o_.outDir);
 
         {
-            std::ofstream out(dir / "cities.csv", std::ios::binary);
+            payguard::OutputFile file(dir / "cities.csv", std::ios::binary);
+            auto& out = file.stream();
             out << "city,latitude,longitude\n";
             for (const auto& c : kCities) {
                 out << c.name << ',' << c.lat << ',' << c.lon << '\n';
             }
+            file.close();
         }
         {
-            std::ofstream out(dir / "blocked_merchants.txt", std::ios::binary);
+            payguard::OutputFile file(dir / "blocked_merchants.txt", std::ios::binary);
+            auto& out = file.stream();
             out << "# generated blocklist\n";
             for (int i = 0; i < kBlockedMerchants; ++i) {
                 char id[16];
                 std::snprintf(id, sizeof(id), "M%04d", kBlockedMerchantBase + i);
                 out << id << '\n';
             }
+            file.close();
         }
         {
-            std::ofstream out(dir / "accounts.csv", std::ios::binary);
+            payguard::OutputFile file(dir / "accounts.csv", std::ios::binary);
+            auto& out = file.stream();
             out << "card_id,balance,credit_limit,daily_limit,home_city,status\n";
             for (const auto& c : cards_) {
                 out << c.id << ',' << payguard::formatMoney(c.balance) << ','
                     << payguard::formatMoney(c.credit) << ',' << payguard::formatMoney(c.daily) << ','
                     << kCities[c.home].name << ',' << (c.active ? "ACTIVE" : "BLOCKED") << '\n';
             }
+            file.close();
         }
 
         // Malformed rows go at random positions in the transaction stream.
@@ -370,8 +370,10 @@ private:
         }
         std::sort(badPositions.begin(), badPositions.end());
 
-        std::ofstream txns(dir / "transactions.csv", std::ios::binary);
-        std::ofstream labels(dir / "labels.csv", std::ios::binary);
+        payguard::OutputFile txnFile(dir / "transactions.csv", std::ios::binary);
+        payguard::OutputFile labelFile(dir / "labels.csv", std::ios::binary);
+        auto& txns = txnFile.stream();
+        auto& labels = labelFile.stream();
         txns << "txn_id,card_id,merchant_id,amount,city,timestamp\n";
         labels << "txn_id,is_fraud,fraud_type\n";
 
@@ -408,6 +410,9 @@ private:
         }
         txns << txnBuf;
         labels << labelBuf;
+        txnFile.close();
+        labelFile.close();
+        if (progress) progress(5);
 
         std::size_t fraudTotal = 0;
         for (int t = 1; t < kTypeCount; ++t) {
@@ -434,7 +439,7 @@ private:
         }
     }
 
-    Options o_;
+    payguard::SyntheticOptions o_;
     std::mt19937_64 rng_;
     std::vector<Card> cards_;
     std::vector<double> weights_;
@@ -445,64 +450,8 @@ private:
     std::array<std::size_t, kTypeCount> fraudByType_{};
 };
 
-void usage() {
-    std::cout << R"(Usage: generate_data [options]
-  --accounts N       number of cards                       [10000]
-  --transactions M   approximate number of transactions    [1000000]
-  --fraud-rate F     fraction of transactions that are fraud [0.02]
-  --days D           length of the simulated period        [30]
-  --malformed K      malformed rows to inject              [0]
-  --seed S           random seed                           [42]
-  --out DIR          output directory                      [data/generated]
-)";
-}
-
 }  // namespace
 
-int main(int argc, char** argv) {
-    Options o;
-    for (int i = 1; i < argc; ++i) {
-        const std::string arg = argv[i];
-        if (arg == "-h" || arg == "--help") {
-            usage();
-            return 0;
-        }
-        if (i + 1 >= argc) {
-            std::cerr << "error: " << arg << " needs a value\n";
-            return 2;
-        }
-        const std::string value = argv[++i];
-        const auto integer = payguard::parseInt64(value);
-        const auto real = payguard::parseDouble(value);
-        if (arg == "--out") {
-            o.outDir = value;
-        } else if (arg == "--fraud-rate" && real && *real >= 0.0 && *real < 1.0) {
-            o.fraudRate = *real;
-        } else if (integer && *integer >= 0 && arg == "--accounts" && *integer > 0) {
-            o.accounts = static_cast<std::size_t>(*integer);
-        } else if (integer && *integer > 0 && arg == "--transactions") {
-            o.transactions = static_cast<std::size_t>(*integer);
-        } else if (integer && *integer >= 4 && arg == "--days") {
-            o.days = static_cast<int>(*integer);
-        } else if (integer && *integer >= 0 && arg == "--malformed") {
-            o.malformed = static_cast<std::size_t>(*integer);
-        } else if (integer && arg == "--seed") {
-            o.seed = static_cast<std::uint64_t>(*integer);
-        } else {
-            std::cerr << "error: bad option or value: " << arg << ' ' << value << '\n';
-            usage();
-            return 2;
-        }
-    }
-    if (o.accounts > 9'999'999) {
-        std::cerr << "error: at most 9,999,999 accounts\n";
-        return 2;
-    }
-    try {
-        Generator(o).run();
-    } catch (const std::exception& e) {
-        std::cerr << "fatal: " << e.what() << '\n';
-        return 1;
-    }
-    return 0;
+void payguard::generateData(const SyntheticOptions& options, std::function<void(int)> progress) {
+    Generator(options).run(progress);
 }

@@ -62,9 +62,14 @@ RuleFactory::RuleFactory() {
     // rules together reach DECLINE (>= 70), and a blocklisted merchant is
     // declined on its own.
     registerRule("velocity", [](const RuleParams& p, const RuleContext&) {
+        const auto pairMax = p.integer("pair_max_rupees", 0);
+        if (pairMax < 0 || pairMax > kMaxAmount / kPaisePerRupee) {
+            throw ConfigError(where(p.type(), "pair_max_rupees") + " is out of range");
+        }
         return std::make_unique<VelocityRule>(static_cast<int>(p.integer("max_txns", 5)),
                                               p.integer("window_seconds", 60),
-                                              p.number("score", 45));
+                                              p.number("score", 45),
+                                              p.integer("pair_window_seconds", 0), rupees(pairMax));
     });
     registerRule("amount_anomaly", [](const RuleParams& p, const RuleContext&) {
         const long long minHistory = p.integer("min_history", 10);

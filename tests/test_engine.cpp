@@ -13,6 +13,7 @@
 #include "payguard/Config.h"
 #include "payguard/Loaders.h"
 #include "payguard/MetricsCollector.h"
+#include "payguard/OutputFile.h"
 #include "payguard/Pipeline.h"
 #include "payguard/Report.h"
 #include "payguard/RiskyCardTracker.h"
@@ -228,6 +229,7 @@ TEST_F(SampleDataTest, ProducesExpectedDecisions) {
         {"T000014", {Verdict::Flag, DeclineReason::None, {"VELOCITY"}}},
         {"T000015",
          {Verdict::Decline, DeclineReason::FraudSuspected, {"VELOCITY", "GEO_IMPOSSIBLE"}}},
+        {"T000017", {Verdict::Flag, DeclineReason::None, {"ROUND_AMOUNT_BURST"}}},
         {"T000018", {Verdict::Flag, DeclineReason::None, {"ROUND_AMOUNT_BURST"}}},
         {"T000019", {Verdict::Decline, DeclineReason::UnknownCity, {}}},
         {"T000030", {Verdict::Flag, DeclineReason::None, {"AMOUNT_ANOMALY"}}},
@@ -263,6 +265,7 @@ TEST_F(SampleDataTest, PipelineMatchesSequentialRunAndWritesOutputs) {
     const std::size_t threads = 4;
     MetricsCollector metrics(threads, engine->ruleNames());
     const std::string auditPath = ::testing::TempDir() + "payguard_sample_audit.log";
+    std::ofstream(auditPath, std::ios::trunc).close();
     AlertQueue alerts;
     RiskyCardTracker risky;
     const Money before = store_.totalBalance();
@@ -280,25 +283,28 @@ TEST_F(SampleDataTest, PipelineMatchesSequentialRunAndWritesOutputs) {
     }
 
     const auto summary = metrics.summarize();
-    EXPECT_EQ(summary.approved, 19u);
-    EXPECT_EQ(summary.flagged, 4u);
+    EXPECT_EQ(summary.approved, 18u);
+    EXPECT_EQ(summary.flagged, 5u);
     EXPECT_EQ(summary.declined, 8u);
     EXPECT_EQ(summary.declineReasons[static_cast<std::size_t>(DeclineReason::FraudSuspected)], 2u);
     EXPECT_EQ(before - summary.approvedSpend, store_.totalBalance());
     EXPECT_EQ(store_.find("C1005")->balance(), rupees(14'790));
 
     // Per-rule hit counters, in engine rule order.
-    EXPECT_EQ(summary.ruleHits, (std::vector<std::uint64_t>{2, 1, 2, 1, 1}));
+    EXPECT_EQ(summary.ruleHits, (std::vector<std::uint64_t>{2, 1, 2, 1, 2}));
 
     // Analyst queue: flagged only, riskiest first.
     const auto sorted = alerts.drainSorted();
-    ASSERT_EQ(sorted.size(), 4u);
+    ASSERT_EQ(sorted.size(), 5u);
     EXPECT_DOUBLE_EQ(sorted.front().riskScore, 45);
     EXPECT_DOUBLE_EQ(sorted.back().riskScore, 40);
 
-    const auto top = risky.topK(1);
-    ASSERT_EQ(top.size(), 1u);
-    EXPECT_EQ(top[0].cardId, "C1005");  // velocity flag (45) + velocity/geo decline (90)
+    const auto top = risky.topK(2);
+    ASSERT_EQ(top.size(), 2u);
+    EXPECT_EQ(top[0].cardId, "C1004");
+    EXPECT_DOUBLE_EQ(top[0].totalScore, 160);  // blocked merchant + two round-amount flags
+    EXPECT_EQ(top[1].cardId, "C1005");
+    EXPECT_DOUBLE_EQ(top[1].totalScore, 135);  // velocity flag + velocity/geo decline
 
     std::ifstream in(auditPath);
     std::string line;
@@ -343,6 +349,7 @@ TEST(AuditLogger, FormatsLines) {
 TEST(AuditLogger, SyncAndAsyncModesWriteEverything) {
     for (auto mode : {AuditLogger::Mode::Sync, AuditLogger::Mode::Async}) {
         const std::string path = ::testing::TempDir() + "payguard_audit_mode.log";
+        std::ofstream(path, std::ios::trunc).close();
         {
             AuditLogger logger(path, mode, 64);  // tiny buffer exercises back-pressure
             for (int i = 0; i < 200; ++i) {
@@ -369,6 +376,43 @@ TEST(AuditLogger, SyncAndAsyncModesWriteEverything) {
 TEST(AuditLogger, UnwritablePathThrows) {
     EXPECT_THROW(AuditLogger(::testing::TempDir() + "no/such/dir/audit.log"), IoError);
 }
+
+TEST(AuditLogger, ReopeningPreservesPriorRunsAndCountsOnlyNewLines) {
+    const std::string path = ::testing::TempDir() + "payguard_append.log";
+    std::ofstream(path) << "original\n";
+    for (auto mode : {AuditLogger::Mode::Sync, AuditLogger::Mode::Async}) {
+        AuditLogger log(path, mode);
+        log.write("next\n");
+        log.close();
+        EXPECT_EQ(log.linesWritten(), 1u);
+    }
+    std::ifstream in(path);
+    std::ostringstream content;
+    content << in.rdbuf();
+    EXPECT_EQ(content.str(), "original\nnext\nnext\n");
+}
+
+TEST(OutputFile, ReportsStreamFailureOnClose) {
+    OutputFile file(::testing::TempDir() + "payguard_failed_report.csv");
+    file.stream().setstate(std::ios::badbit);
+    EXPECT_THROW(file.close(), IoError);
+}
+
+#ifdef __linux__
+TEST(AuditLogger, FullDevicePropagatesErrorsWithoutBlocking) {
+    for (auto mode : {AuditLogger::Mode::Sync, AuditLogger::Mode::Async}) {
+        AuditLogger log("/dev/full", mode, 1);
+        EXPECT_THROW({
+            for (int i = 0; i < 10; ++i) {
+                log.write(std::string(16384, 'x') + "\n");
+            }
+            log.flush();
+        }, IoError);
+        EXPECT_THROW(log.flush(), IoError);
+        EXPECT_THROW(log.close(), IoError);
+    }
+}
+#endif
 
 // ---------------------------------------------------------------- Alerts and observers
 
